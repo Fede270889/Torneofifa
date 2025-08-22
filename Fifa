@@ -1,0 +1,517 @@
+import React, { useEffect, useMemo, useState } from "react";
+
+// Torneo 8 Equipos – App Web Interactiva (Single-file React)
+// Diseño: TailwindCSS (la vista de Canvas ya lo incluye)
+// Características principales:
+// - Editar nombres de 8 equipos
+// - Sorteo de grupos A/B (aleatorio) y cruces inter-grupo (1 partido por equipo)
+// - Generación automática de 16 partidos (A:6, B:6, Cruzados:4)
+// - Ingreso de goles por partido + selección de ganador por penales SOLO cuando hay empate
+// - Puntuación: 3 por victoria en tiempo regular; si hay empate: 2 para ganador por penales y 1 para el otro
+// - Tabla unificada (8 equipos): PJ, PG, PE, PP, GF, GC, DG, Puntos
+//   * IMPORTANTÍSIMO: PG/PE/PP se basan SOLO en tiempo regular (así PJ = PG + PE + PP siempre)
+// - Semifinales (1º vs 4º, 2º vs 3º) y Final con misma lógica (penales si empate)
+// - Guardado automático en localStorage + Exportar/Importar JSON
+
+const DEFAULT_TEAMS = Array.from({ length: 8 }, (_, i) => `Equipo ${i + 1}`);
+
+function shuffle<T>(arr: T[]): T[] {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function pairsForGroup(idx4: number[]): [number, number][] {
+  // idx4.length === 4 ; all vs all -> 6 pares
+  const res: [number, number][] = [];
+  for (let i = 0; i < idx4.length; i++) {
+    for (let j = i + 1; j < idx4.length; j++) {
+      res.push([idx4[i], idx4[j]]);
+    }
+  }
+  return res;
+}
+
+function makeId(a: number, b: number, label: string) {
+  return `${label}-${Math.min(a, b)}-${Math.max(a, b)}`;
+}
+
+// Tipos simples (evitamos TypeScript estricto por ser single-file)
+/** @typedef {{ id:string, kind:'A'|'B'|'CROSS'|'SF1'|'SF2'|'FINAL', home:number, away:number }} MatchDef */
+/** @typedef {{ goalsHome?:number|null, goalsAway?:number|null, penWinner?:'home'|'away'|null }} MatchResult */
+
+const STORAGE_KEY = "torneo8-webapp-v1";
+
+export default function Torneo8App() {
+  // --- Estado base ---
+  const [teams, setTeams] = useState<string[]>(() => {
+    const saved = load().teams;
+    return saved?.length === 8 ? saved : DEFAULT_TEAMS;
+  });
+  const [groupA, setGroupA] = useState<number[]>(() => load().groupA || [0,1,2,3]);
+  const [groupB, setGroupB] = useState<number[]>(() => load().groupB || [4,5,6,7]);
+  const [crossMap, setCrossMap] = useState<number[]>(() => load().crossMap || [0,1,2,3]); // A[i] vs B[crossMap[i]]
+
+  // Resultados de todos los partidos de fase "liguilla" (16)
+  const [results, setResults] = useState<Record<string, MatchResult>>(() => load().results || {});
+
+  // Semis y final (se recalculan participantes desde la tabla cada render; guardamos solo los marcadores)
+  const [sf1, setSF1] = useState<MatchResult>(() => load().sf1 || {});
+  const [sf2, setSF2] = useState<MatchResult>(() => load().sf2 || {});
+  const [finalM, setFinalM] = useState<MatchResult>(() => load().finalM || {});
+
+  // --- Persistencia ---
+  useEffect(() => {
+    save({ teams, groupA, groupB, crossMap, results, sf1, sf2, finalM });
+  }, [teams, groupA, groupB, crossMap, results, sf1, sf2, finalM]);
+
+  // --- Generador de partidos ---
+  const matches = useMemo<MatchDef[]>(() => {
+    const def: MatchDef[] = [];
+    // Grupo A: 6
+    for (const [i, j] of pairsForGroup(groupA)) def.push({ id: makeId(i, j, 'A'), kind: 'A', home: i, away: j });
+    // Grupo B: 6
+    for (const [i, j] of pairsForGroup(groupB)) def.push({ id: makeId(i, j, 'B'), kind: 'B', home: i, away: j });
+    // Cruzados: 4 (A[i] vs B[crossMap[i]])
+    for (let i = 0; i < 4; i++) {
+      const aIdx = groupA[i];
+      const bIdx = groupB[crossMap[i]];
+      def.push({ id: makeId(aIdx, bIdx, 'C'), kind: 'CROSS', home: aIdx, away: bIdx });
+    }
+    return def;
+  }, [groupA, groupB, crossMap]);
+
+  // --- Cálculo de tabla ---
+  const table = useMemo(() => calcTable(teams, matches, results), [teams, matches, results]);
+  const top4 = table.slice(0, 4).map((row) => row.teamIndex);
+
+  // Si cambian los participantes de semis/final (por cambios en resultados), vaciar marcadores
+  useEffect(() => {
+    setSF1({});
+    setSF2({});
+    setFinalM({});
+  }, [top4.join(",")]);
+
+  const sf1Def: MatchDef | null = top4.length === 4 ? { id: 'SF1', kind: 'SF1', home: top4[0], away: top4[3] } : null;
+  const sf2Def: MatchDef | null = top4.length === 4 ? { id: 'SF2', kind: 'SF2', home: top4[1], away: top4[2] } : null;
+  const finalDef: MatchDef | null = (winnerOf(sf1Def, sf1, teams) && winnerOf(sf2Def, sf2, teams))
+    ? { id: 'FINAL', kind: 'FINAL', home: winnerOf(sf1Def, sf1, teams)!, away: winnerOf(sf2Def, sf2, teams)! }
+    : null;
+
+  const championIdx = winnerOf(finalDef, finalM, teams);
+
+  // --- Handlers ---
+  const updateTeam = (i: number, name: string) => {
+    const next = [...teams];
+    next[i] = name;
+    setTeams(next);
+  };
+
+  const randomizeGroups = () => {
+    const order = shuffle(Array.from({ length: 8 }, (_, i) => i));
+    const A = order.slice(0, 4);
+    const B = order.slice(4, 8);
+    setGroupA(A);
+    setGroupB(B);
+    // cruzados: permutación 0..3
+    const perm = shuffle([0, 1, 2, 3]);
+    setCrossMap(perm);
+    // Reset resultados de liguilla
+    setResults({});
+  };
+
+  const resetAll = () => {
+    setTeams(DEFAULT_TEAMS);
+    setGroupA([0,1,2,3]);
+    setGroupB([4,5,6,7]);
+    setCrossMap([0,1,2,3]);
+    setResults({});
+    setSF1({});
+    setSF2({});
+    setFinalM({});
+  };
+
+  const exportJSON = () => {
+    const payload = JSON.stringify({ teams, groupA, groupB, crossMap, results, sf1, sf2, finalM }, null, 2);
+    navigator.clipboard?.writeText(payload).catch(() => {});
+    alert("Se copió la configuración al portapapeles (JSON)");
+  };
+
+  const importJSON = () => {
+    const txt = prompt("Pega aquí el JSON exportado");
+    if (!txt) return;
+    try {
+      const obj = JSON.parse(txt);
+      setTeams(obj.teams || DEFAULT_TEAMS);
+      setGroupA(obj.groupA || [0,1,2,3]);
+      setGroupB(obj.groupB || [4,5,6,7]);
+      setCrossMap(obj.crossMap || [0,1,2,3]);
+      setResults(obj.results || {});
+      setSF1(obj.sf1 || {});
+      setSF2(obj.sf2 || {});
+      setFinalM(obj.finalM || {});
+    } catch (e) {
+      alert("JSON inválido");
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      <header className="sticky top-0 z-10 bg-white/70 backdrop-blur border-b">
+        <div className="mx-auto max-w-6xl px-4 py-3 flex items-center justify-between">
+          <h1 className="text-xl font-bold">Torneo 8 Equipos</h1>
+          <div className="flex gap-2">
+            <button className="px-3 py-1.5 rounded-2xl bg-slate-900 text-white shadow" onClick={randomizeGroups}>SORTEAR grupos & cruces</button>
+            <button className="px-3 py-1.5 rounded-2xl bg-white border shadow" onClick={exportJSON}>Exportar</button>
+            <button className="px-3 py-1.5 rounded-2xl bg-white border shadow" onClick={importJSON}>Importar</button>
+            <button className="px-3 py-1.5 rounded-2xl bg-white border shadow" onClick={resetAll}>Reiniciar</button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl px-4 py-6 grid gap-6">
+        {/* Equipos */}
+        <section className="bg-white rounded-2xl shadow p-4">
+          <h2 className="font-semibold text-lg mb-3">Equipos</h2>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            {teams.map((t, i) => (
+              <div key={i} className="flex items-center gap-2">
+                <span className="text-sm w-12">{`#${i+1}`}</span>
+                <input
+                  className="flex-1 px-3 py-2 rounded-xl border focus:outline-none focus:ring"
+                  value={t}
+                  onChange={(e) => updateTeam(i, e.target.value)}
+                />
+              </div>
+            ))}
+          </div>
+          <p className="text-xs text-slate-500 mt-2">Sugerencia: usa “SORTEAR” para mezclar grupos y cruces.</p>
+        </section>
+
+        {/* Grupos */}
+        <section className="grid md:grid-cols-2 gap-6">
+          <GroupCard title="Grupo A" teams={groupA.map(i => teams[i])} />
+          <GroupCard title="Grupo B" teams={groupB.map(i => teams[i])} />
+        </section>
+
+        {/* Partidos */}
+        <section className="bg-white rounded-2xl shadow p-4">
+          <h2 className="font-semibold text-lg mb-3">Partidos (fase de grupos + cruzados)</h2>
+          <MatchesTable
+            teams={teams}
+            matches={matches}
+            results={results}
+            onChange={(id, field, value) => setResults(prev => ({ ...prev, [id]: { ...prev[id], [field]: value } }))}
+          />
+          <p className="text-xs text-slate-500 mt-3">Puntuación: 3 por victoria en 90'. Si hay empate: 2 para el ganador por penales, 1 para el otro. Los penales no suman a GF/GC.</p>
+        </section>
+
+        {/* Tabla */}
+        <section className="bg-white rounded-2xl shadow p-4">
+          <h2 className="font-semibold text-lg mb-3">Tabla de posiciones (unificada)</h2>
+          <Standings teams={teams} rows={table} />
+        </section>
+
+        {/* Fase final */}
+        <section className="bg-white rounded-2xl shadow p-4">
+          <h2 className="font-semibold text-lg mb-3">Fase final</h2>
+          <Knockout
+            label="Semifinal 1 (1º vs 4º)"
+            matchDef={sf1Def}
+            teams={teams}
+            value={sf1}
+            onChange={setSF1}
+          />
+          <Knockout
+            label="Semifinal 2 (2º vs 3º)"
+            matchDef={sf2Def}
+            teams={teams}
+            value={sf2}
+            onChange={setSF2}
+          />
+          <div className="h-4" />
+          <Knockout
+            label="FINAL"
+            matchDef={finalDef}
+            teams={teams}
+            value={finalM}
+            onChange={setFinalM}
+          />
+          <div className="mt-4 p-3 rounded-xl bg-slate-50 border">
+            <p className="font-medium">Campeón: {championIdx != null ? teams[championIdx] : "—"}</p>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+function GroupCard({ title, teams }: { title: string, teams: string[] }) {
+  return (
+    <div className="bg-white rounded-2xl shadow p-4">
+      <h3 className="font-semibold mb-2">{title}</h3>
+      <ul className="grid gap-1 text-sm">
+        {teams.map((t, i) => (
+          <li key={i} className="px-3 py-2 rounded-xl border bg-slate-50">{t}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function MatchesTable({ teams, matches, results, onChange }:{
+  teams: string[];
+  matches: any[];
+  results: Record<string, any>;
+  onChange: (id:string, field:'goalsHome'|'goalsAway'|'penWinner', value:any)=>void;
+}) {
+  const sorted = [...matches].sort((a,b) => a.kind.localeCompare(b.kind));
+  return (
+    <div className="overflow-auto">
+      <table className="min-w-full border rounded-xl overflow-hidden">
+        <thead className="bg-slate-100">
+          <tr className="text-left text-sm">
+            <th className="p-2 border">Grupo</th>
+            <th className="p-2 border">Local</th>
+            <th className="p-2 border">Visitante</th>
+            <th className="p-2 border text-center">Goles L</th>
+            <th className="p-2 border text-center">Goles V</th>
+            <th className="p-2 border">Ganador por penales (si empate)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {sorted.map((m) => {
+            const r = results[m.id] || {};
+            const gh = r.goalsHome ?? "";
+            const ga = r.goalsAway ?? "";
+            const isPlayed = gh !== "" && ga !== "" && !isNaN(+gh) && !isNaN(+ga);
+            const isDraw = isPlayed && +gh === +ga;
+            return (
+              <tr key={m.id} className="text-sm">
+                <td className="p-2 border">{labelOfKind(m.kind)}</td>
+                <td className="p-2 border">{teams[m.home]}</td>
+                <td className="p-2 border">{teams[m.away]}</td>
+                <td className="p-2 border text-center">
+                  <input
+                    className="w-16 text-center px-2 py-1 rounded border"
+                    type="number" min={0}
+                    value={gh}
+                    onChange={(e)=> onChange(m.id,'goalsHome', parseIntOrBlank(e.target.value))}
+                  />
+                </td>
+                <td className="p-2 border text-center">
+                  <input
+                    className="w-16 text-center px-2 py-1 rounded border"
+                    type="number" min={0}
+                    value={ga}
+                    onChange={(e)=> onChange(m.id,'goalsAway', parseIntOrBlank(e.target.value))}
+                  />
+                </td>
+                <td className="p-2 border">
+                  <select
+                    className="px-2 py-1 rounded border w-full"
+                    value={r.penWinner ?? ""}
+                    onChange={(e)=> onChange(m.id, 'penWinner', e.target.value as 'home'|'away'|'' )}
+                    disabled={!isDraw}
+                  >
+                    <option value="">{isDraw ? 'Selecciona equipo ganador' : '—'}</option>
+                    <option value="home">{teams[m.home]}</option>
+                    <option value="away">{teams[m.away]}</option>
+                  </select>
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function Standings({ teams, rows }:{ teams:string[], rows: ReturnType<typeof calcTable> }){
+  return (
+    <div className="overflow-auto">
+      <table className="min-w-full border rounded-xl overflow-hidden">
+        <thead className="bg-slate-100">
+          <tr className="text-left text-sm">
+            <th className="p-2 border">#</th>
+            <th className="p-2 border">Equipo</th>
+            <th className="p-2 border text-center">PJ</th>
+            <th className="p-2 border text-center">PG</th>
+            <th className="p-2 border text-center">PE</th>
+            <th className="p-2 border text-center">PP</th>
+            <th className="p-2 border text-center">GF</th>
+            <th className="p-2 border text-center">GC</th>
+            <th className="p-2 border text-center">DG</th>
+            <th className="p-2 border text-center">Pts</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, idx) => (
+            <tr key={r.teamIndex} className="text-sm">
+              <td className="p-2 border w-10 text-center">{idx+1}</td>
+              <td className="p-2 border">{teams[r.teamIndex]}</td>
+              <td className="p-2 border text-center">{r.PJ}</td>
+              <td className="p-2 border text-center">{r.PG}</td>
+              <td className="p-2 border text-center">{r.PE}</td>
+              <td className="p-2 border text-center">{r.PP}</td>
+              <td className="p-2 border text-center">{r.GF}</td>
+              <td className="p-2 border text-center">{r.GC}</td>
+              <td className="p-2 border text-center">{r.DG}</td>
+              <td className="p-2 border text-center font-semibold">{r.Pts}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function Knockout({ label, matchDef, teams, value, onChange }:{
+  label:string,
+  matchDef:any,
+  teams:string[],
+  value:MatchResult,
+  onChange:(v:MatchResult)=>void,
+}) {
+  if (!matchDef) {
+    return (
+      <div className="p-3 rounded-xl border bg-slate-50 mb-3">
+        <p className="text-sm">{label}: —</p>
+      </div>
+    );
+  }
+  const gh = value.goalsHome ?? "";
+  const ga = value.goalsAway ?? "";
+  const isPlayed = gh !== "" && ga !== "" && !isNaN(+gh) && !isNaN(+ga);
+  const isDraw = isPlayed && +gh === +ga;
+
+  return (
+    <div className="p-3 rounded-xl border bg-slate-50 mb-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="font-medium">{label}</p>
+        <div className="flex items-center gap-2">
+          <span className="text-sm">{teams[matchDef.home]}</span>
+          <input className="w-16 text-center px-2 py-1 rounded border" type="number" min={0}
+            value={gh} onChange={(e)=> onChange({ ...value, goalsHome: parseIntOrBlank(e.target.value) })} />
+          <span className="text-sm">—</span>
+          <input className="w-16 text-center px-2 py-1 rounded border" type="number" min={0}
+            value={ga} onChange={(e)=> onChange({ ...value, goalsAway: parseIntOrBlank(e.target.value) })} />
+          <span className="text-sm">{teams[matchDef.away]}</span>
+        </div>
+      </div>
+      <div className="mt-2">
+        <select className="px-2 py-1 rounded border" disabled={!isDraw}
+          value={value.penWinner ?? ""}
+          onChange={(e)=> onChange({ ...value, penWinner: (e.target.value || null) as any})}
+        >
+          <option value="">{isDraw ? 'Ganador por penales' : '—'}</option>
+          <option value="home">{teams[matchDef.home]}</option>
+          <option value="away">{teams[matchDef.away]}</option>
+        </select>
+      </div>
+      <p className="text-xs text-slate-500 mt-2">Penales sólo si hay empate. No suman a GF/GC.</p>
+    </div>
+  );
+}
+
+// ---------- Lógica de tabla ----------
+function parseIntOrBlank(v: any) {
+  if (v === "" || v === null || v === undefined) return "";
+  const n = parseInt(String(v), 10);
+  return isNaN(n) ? "" : n;
+}
+
+function labelOfKind(k: 'A'|'B'|'CROSS') {
+  if (k === 'A') return 'Grupo A';
+  if (k === 'B') return 'Grupo B';
+  return 'Cruzado';
+}
+
+function calcTable(teams: string[], matches: any[], results: Record<string, MatchResult>) {
+  const base = teams.map((_, i) => ({
+    teamIndex: i,
+    PJ: 0, PG: 0, PE: 0, PP: 0,
+    GF: 0, GC: 0,
+    DG: 0,
+    Pts: 0,
+  }));
+
+  const add = (idx:number, d:{ PJ?:number, PG?:number, PE?:number, PP?:number, GF?:number, GC?:number, Pts?:number }) => {
+    const r = base[idx];
+    r.PJ += d.PJ ?? 0;
+    r.PG += d.PG ?? 0;
+    r.PE += d.PE ?? 0;
+    r.PP += d.PP ?? 0;
+    r.GF += d.GF ?? 0;
+    r.GC += d.GC ?? 0;
+    r.Pts += d.Pts ?? 0;
+  };
+
+  for (const m of matches) {
+    const r = results[m.id] || {};
+    const gh = r.goalsHome; const ga = r.goalsAway;
+    if (gh === "" || ga === "" || gh == null || ga == null || isNaN(+gh) || isNaN(+ga)) continue; // no cuenta
+
+    // goles a favor/en contra (tiempo regular)
+    add(m.home, { GF: +gh, GC: +ga });
+    add(m.away, { GF: +ga, GC: +gh });
+
+    // PJ cuenta solo si hay ambos goles
+    add(m.home, { PJ: 1 });
+    add(m.away, { PJ: 1 });
+
+    if (+gh > +ga) {
+      // victoria local en 90'
+      add(m.home, { PG: 1, Pts: 3 });
+      add(m.away, { PP: 1 });
+    } else if (+gh < +ga) {
+      // victoria visitante en 90'
+      add(m.away, { PG: 1, Pts: 3 });
+      add(m.home, { PP: 1 });
+    } else {
+      // empate en 90' -> puntos 2/1 por penales
+      const pen = r.penWinner; // 'home'|'away'|null
+      add(m.home, { PE: 1 });
+      add(m.away, { PE: 1 });
+      if (pen === 'home') {
+        add(m.home, { Pts: 2 });
+        add(m.away, { Pts: 1 });
+      } else if (pen === 'away') {
+        add(m.away, { Pts: 2 });
+        add(m.home, { Pts: 1 });
+      }
+    }
+  }
+
+  for (const r of base) r.DG = r.GF - r.GC;
+
+  // Orden: Pts desc, DG desc, GF desc, PG desc
+  return base.sort((a, b) => (
+    b.Pts - a.Pts || b.DG - a.DG || b.GF - a.GF || b.PG - a.PG
+  ));
+}
+
+function winnerOf(def: any, r: MatchResult, teams: string[]): number | null {
+  if (!def) return null;
+  const gh: any = r?.goalsHome; const ga: any = r?.goalsAway;
+  if (gh === "" || ga === "" || gh == null || ga == null || isNaN(+gh) || isNaN(+ga)) return null;
+  if (+gh > +ga) return def.home;
+  if (+ga > +gh) return def.away;
+  if (r?.penWinner === 'home') return def.home;
+  if (r?.penWinner === 'away') return def.away;
+  return null;
+}
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+}
+function save(state:any) {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+}
